@@ -35,3 +35,5 @@ pyinstaller --onefile --windowed --icon Audiobook_player.ico Audiobook_player.py
 * **Del** — удалить текущий файл в корзину
 * **Alt + Колесо мыши** — изменить размер шрифта в списках
 * **Колесо мыши над полосой прогресса** — перемотка на ±5 секунд
+
+![Скачивания](https://shields.io)
