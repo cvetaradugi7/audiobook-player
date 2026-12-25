@@ -445,7 +445,7 @@ class App:
         except Exception: self._ui_font=10
         self._font_save_job=None; self._flash_job=None
         self.folder=None; self.files=[]; self.durs=[]; self.index=-1
-        self.state="stopped"; self.pos=0; self.length=0
+        self.state="stopped"; self.pos=0; self.length=0; self._mci_len=0
         self._drag=False
 
         self._style(); self._build_ui(); self._bind_keys()
@@ -579,8 +579,8 @@ class App:
     def save_pos(self, ui=True):
         if not self.folder or self.index<0: return
         if self.state=="playing":
-            p=mci_q("status tb position")
-            if p.isdigit(): self.pos=int(p)
+            p=self._from_mci(mci_q("status tb position"))
+            if p is not None: self.pos=p
         b=self.book(); base=os.path.basename(self.files[self.index])
         b["file"]=base; b["pos"]=self.pos
         b["updated"]=datetime.now().isoformat(timespec="seconds")
@@ -1312,16 +1312,17 @@ class App:
         self.index=start; self.pos=max(0, pos if start==i else 0)
         mci("setaudio tb volume to %d"%(int(self.vol.get())*10))
         L=mci_q("status tb length")
-        self.length=int(L) if L.isdigit() else (self.durs[start] or 0)
+        self._mci_len=int(L) if L.isdigit() else 0
+        self.length=self.durs[start] or self._mci_len
         if self.length and self.pos>=self.length-800: self.pos=0
         if play:
-            mci("play tb from %d"%self.pos); self.state="playing"
+            mci("play tb from %d"%self._to_mci(self.pos)); self.state="playing"
         else:
             if self.pos:
-                mci("seek tb to %d"%self.pos)
-                q=mci_q("status tb position")
-                if not q.isdigit() or abs(int(q)-self.pos)>1500:
-                    mci("play tb from %d"%self.pos); mci("pause tb")
+                mci("seek tb to %d"%self._to_mci(self.pos))
+                q=self._from_mci(mci_q("status tb position"))
+                if q is None or abs(q-self.pos)>1500:
+                    mci("play tb from %d"%self._to_mci(self.pos)); mci("pause tb")
             self.state="paused"
         if self.length and not self.durs[start]:
             self.durs[start]=self.length
@@ -1341,16 +1342,28 @@ class App:
         if self.index>=0:
             self.chapters.selection_set(str(self.index)); self.chapters.see(str(self.index))
 
+    def _from_mci(self, p):
+        if not p.isdigit(): return None
+        p=int(p)
+        if self.length>0 and self._mci_len>0 and abs(self.length-self._mci_len)>2000:
+            return min(self.length, int(p*self.length/self._mci_len))
+        return p
+
+    def _to_mci(self, ms):
+        if self.length>0 and self._mci_len>0 and abs(self.length-self._mci_len)>2000:
+            return int(ms*self._mci_len/self.length)
+        return ms
+
     # ---------- транспорт ----------
     def play_pause(self):
         if not self.files: return
         if self.state=="playing":
             mci("pause tb"); self.state="paused"; self.save_pos()
         elif self.state=="paused":
-            p=mci_q("status tb position")
-            pos=int(p) if p.isdigit() else self.pos
+            p=self._from_mci(mci_q("status tb position"))
+            pos=p if p is not None else self.pos
             if self.length and pos>=self.length-800: pos=0
-            mci("play tb from %d"%pos); self.state="playing"
+            mci("play tb from %d"%self._to_mci(pos)); self.state="playing"
         else:
             self._open_track(self.index if self.index>=0 else 0, self.pos, play=True)
         self.b_play.configure(text="⏸" if self.state=="playing" else "▶")
@@ -1388,8 +1401,8 @@ class App:
 
     def stop(self):
         if self.state=="playing":
-            p=mci_q("status tb position")
-            if p.isdigit(): self.pos=int(p)
+            p=self._from_mci(mci_q("status tb position"))
+            if p is not None: self.pos=p
         mci("close tb"); self.state="stopped"
         self.b_play.configure(text="▶"); self._update_time(); self.save_pos()
 
@@ -1407,12 +1420,12 @@ class App:
         if not self.files or self.index<0: return
         ms=max(0, min(ms, self.length or ms))
         if self.state=="playing":
-            mci("play tb from %d"%ms)
+            mci("play tb from %d"%self._to_mci(ms))
         elif self.state=="paused":
-            mci("seek tb to %d"%ms)
-            p=mci_q("status tb position")
-            if not p.isdigit() or abs(int(p)-ms)>1500:
-                mci("play tb from %d"%ms); mci("pause tb")
+            mci("seek tb to %d"%self._to_mci(ms))
+            p=self._from_mci(mci_q("status tb position"))
+            if p is None or abs(p-ms)>1500:
+                mci("play tb from %d"%self._to_mci(ms)); mci("pause tb")
         self.pos=ms; self._update_time(); self.save_pos()
 
     def _vol_change(self, _):
@@ -1437,8 +1450,8 @@ class App:
                         self.b_play.configure(text="▶"); self.flash("Книга дочитана")
                     self.save_pos()
                 else:
-                    p=mci_q("status tb position")
-                    if p.isdigit(): self.pos=int(p)
+                    p=self._from_mci(mci_q("status tb position"))
+                    if p is not None: self.pos=p
                     if not self._drag: self._update_time()
         except Exception:
             pass
