@@ -457,7 +457,9 @@ class App:
         if g:
             try: self.root.geometry(g)
             except Exception: pass
-        v=int(self.data["settings"].get("volume",70)); self.vol.set(v)
+        v=int(self.data["settings"].get("volume",70))
+        self.vol.set(v)
+        self.vol_lbl.configure(text="%d%%"%v)
 
         start_folder=None; start_file=None; autoplay=False
         if arg:
@@ -650,15 +652,15 @@ class App:
         self.sync_tree_var=tk.BooleanVar(value=bool(self.data["settings"].get("sync_tree",True)))
         self.mp3_only_var=tk.BooleanVar(value=bool(self.data["settings"].get("mp3_only",True)))
         self.media_keys_var=tk.BooleanVar(value=bool(self.data["settings"].get("media_keys",True)))
-        # Приводим свои записи в порядок при каждом старте: иконка и команда
-        # ProgID всегда актуальны; старый дублирующий пункт ProgID\shell\read
-        # (он давал два «Читать аудиокнигу») удаляется. UserChoice не трогаем.
-        try:
-            cmd,icon=self._assoc_cmd_icon()
-            self._register_app(cmd, icon)
-            if self._ctx_menu_installed(): self._register_context_menu()
-        except Exception: pass
-        self.ctx_menu_var=tk.BooleanVar(value=self._ctx_menu_installed())
+        # Пока ассоциация не включена, ничего в реестре не прописываем: иначе
+        # Windows при отсутствии выбора сама выбирает наш ProgID из OpenWithProgids.
+        # Когда ассоциация включена — обновляем команду/иконку ProgID при каждом старте.
+        if self._assoc_is_default():
+            try:
+                cmd,icon=self._assoc_cmd_icon()
+                self._register_app(cmd, icon)
+            except Exception: pass
+        self.assoc_var=tk.BooleanVar(value=self._assoc_is_default())
         self._scan_gen=0
         self._mp3_cache={}
         self._scan_pending=set()
@@ -738,7 +740,8 @@ class App:
 
     def _menu(self):
         m=tk.Menu(self.root, bg=PAPER, fg=INK, activebackground=SEL, activeforeground=INK, tearoff=0)
-        f=tk.Menu(m, tearoff=0, bg=PAPER, fg=INK, activebackground=SEL)
+        f=tk.Menu(m, tearoff=0, bg=PAPER, fg=INK, activebackground=SEL,
+                  postcommand=self._sync_assoc_menus)
         f.add_command(label="Открыть папку…\tCtrl+O", command=self.open_folder)
         f.add_command(label="Открыть файл…", command=self.open_file)
         self.recent_menu=tk.Menu(f, tearoff=0, bg=PAPER, fg=INK, activebackground=SEL)
@@ -747,11 +750,8 @@ class App:
         f.add_command(label="Экспорт базы (в папку программы)…", command=self.export_db)
         f.add_command(label="Импорт базы…", command=self.import_db)
         f.add_separator()
-        a=tk.Menu(f, tearoff=0, bg=PAPER, fg=INK, activebackground=SEL)
-        a.add_checkbutton(label="Пункт «Читать аудиокнигу» в меню файлов",
-                          variable=self.ctx_menu_var, command=self._on_ctx_menu_toggle)
-        a.add_command(label="Сделать программой по умолчанию", command=self.assoc_default)
-        f.add_cascade(label="Ассоциации", menu=a)
+        f.add_checkbutton(label="Открывать .mp3, .wav, .wma здесь",
+                          variable=self.assoc_var, command=self._on_assoc_toggle)
         f.add_separator(); f.add_command(label="Выход", command=self._on_close)
         m.add_cascade(label="Файл", menu=f)
         k=tk.Menu(m, tearoff=0, bg=PAPER, fg=INK, activebackground=SEL)
@@ -759,12 +759,12 @@ class App:
         k.add_command(label="Показать в проводнике", command=self.show_explorer)
         k.add_checkbutton(label="Дерево каталогов следует за книгой", variable=self.sync_tree_var,
                           command=self._on_sync_toggle)
-        k.add_checkbutton(label="Только папки с MP3", variable=self.mp3_only_var,
+        k.add_checkbutton(label="Только папки с аудио", variable=self.mp3_only_var,
                           command=self._on_mp3_filter_toggle)
         k.add_checkbutton(label="Перехватывать медиа-клавиши", variable=self.media_keys_var,
                           command=self._on_media_keys_toggle)
         k.add_separator()
-        k.add_command(label="Удалить текущий файл в корзину\tDel", command=self.delete_selected)
+        k.add_command(label="Удалить выбранный файл в корзину\tDel", command=self.delete_selected)
         m.add_cascade(label="Книга", menu=k)
         h=tk.Menu(m, tearoff=0, bg=PAPER, fg=INK, activebackground=SEL)
         h.add_command(label="Горячие клавиши", command=self.help_keys)
@@ -933,26 +933,35 @@ class App:
                 d=chr(65+i)+":\\"
                 self._tree_add("", d, d)
 
+    def _run_io_timeout(self, fn, default, timeout=0.6):
+        q=queue.Queue()
+        def worker():
+            try: q.put(fn())
+            except Exception: q.put(default)
+        threading.Thread(target=worker, daemon=True).start()
+        try: return q.get(timeout=timeout)
+        except queue.Empty: return default
+
     def _has_subdirs(self, d):
-        try:
+        def scan():
             with os.scandir(d) as it:
                 for e in it:
                     try:
                         if e.is_dir() and not self._skip_dir(e.name): return True
                     except OSError: pass
-        except Exception: pass
-        return False
+            return False
+        return self._run_io_timeout(scan, False)
 
     def _subdirs(self, d):
-        out=[]
-        try:
+        def scan():
+            out=[]
             with os.scandir(d) as it:
                 for e in it:
                     try:
                         if e.is_dir() and not self._skip_dir(e.name): out.append(e.path)
                     except OSError: pass
-        except Exception: pass
-        return sorted(out, key=lambda p:natural_key(os.path.basename(p)))
+            return sorted(out, key=lambda p:natural_key(os.path.basename(p)))
+        return self._run_io_timeout(scan, [])
 
     # --- фильтр «только папки с MP3» (фоновая проверка поддеревьев) ---
     MP3_SCAN_DEPTH=4
@@ -965,7 +974,7 @@ class App:
                 for e in it:
                     try:
                         if e.is_file(follow_symlinks=False):
-                            if e.name.lower().endswith(".mp3"): return True
+                            if is_audio(e.name): return True
                         elif depth>0 and e.is_dir(follow_symlinks=False) and not self._skip_scan_dir(e.name):
                             subs.append(e.path)
                     except OSError: pass
@@ -1061,7 +1070,7 @@ class App:
         self._invalidate_tree_scan()
         self._rebuild_tree()
         self.save()
-        self.flash("Показаны только папки с MP3" if on else "Показаны все папки")
+        self.flash("Показаны только папки с аудио" if on else "Показаны все папки")
 
     def _is_placeholder(self, iid):
         try: v=self.tree.item(iid,"values")
@@ -1242,14 +1251,15 @@ class App:
 
     # ---------- книга ----------
     def load_book(self, folder, file=None, autoplay=False):
-        if not folder or not os.path.isdir(folder): return
+        if not folder or not self._run_io_timeout(lambda: os.path.isdir(folder), False):
+            self.flash("Папка недоступна")
+            return
         if self.folder and self.index>=0: self.save_pos()
         mci("close tb"); self.state="stopped"
         self.folder=os.path.abspath(folder)
-        try:
-            names=[f for f in os.listdir(folder) if is_audio(f)]
-        except Exception as ex:
-            self.flash("Ошибка папки: %s"%ex); return
+        names=self._run_io_timeout(lambda: [f for f in os.listdir(folder) if is_audio(f)], None, timeout=1.5)
+        if names is None:
+            self.flash("Папка не отвечает (таймаут сети)"); return
         names.sort(key=natural_key)
         self.files=[os.path.join(folder,n) for n in names]
         self.bad=set()
@@ -1606,8 +1616,6 @@ class App:
         if not os.path.exists(pyw): pyw=sys.executable
         return '"%s" "%s" "%%1"'%(pyw, os.path.abspath(__file__)), os.path.basename(pyw)
 
-    CTX_SHELL = r"Software\Classes\SystemFileAssociations\%s\shell\AudiobookPlayer.audio"
-
     def _set_window_icon(self, win):
         ico=icon_file()
         if ico:
@@ -1645,49 +1653,82 @@ class App:
         try: winreg.DeleteKey(winreg.HKEY_CURRENT_USER, subkey)
         except Exception: pass
 
-    def _remove_legacy_read_verb(self):
-        # Старый пункт «Читать аудиокнигу» жил ещё и в ProgID — из-за этого
-        # при совпадении с расширением в меню Проводника было два одинаковых пункта.
-        self._reg_delete_tree(r"Software\Classes\%s\shell\read"%PROGID)
+    def _sync_assoc_menus(self):
+        # Перед каждым открытием подменю сверяем галочку с фактическим состоянием
+        # (UserChoice), чтобы она не расходилась с реальностью.
+        try: self.assoc_var.set(self._assoc_is_default())
+        except Exception: pass
 
-    def _ctx_menu_installed(self):
-        for e in AUDIO:
-            try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, (self.CTX_SHELL%e)+r"\command") as k:
-                    if not winreg.QueryValueEx(k, None)[0]: return False
-            except Exception:
-                return False
-        return True
+    def _assoc_is_default(self):
+        return all(self._current_user_choice(e)==PROGID for e in AUDIO)
 
-    def _register_context_menu(self):
-        cmd,icon=self._assoc_cmd_icon()
-        self._remove_legacy_read_verb()
-        for e in AUDIO:
-            base=self.CTX_SHELL%e
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base) as k:
-                winreg.SetValue(k, None, winreg.REG_SZ, "Читать аудиокнигу")
-                winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, icon)
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base+r"\command") as ck:
-                winreg.SetValue(ck, None, winreg.REG_SZ, cmd)
-        sh_assoc_changed()
-
-    def _unregister_context_menu(self):
-        self._remove_legacy_read_verb()
-        for e in AUDIO:
-            self._reg_delete_tree(self.CTX_SHELL%e)
-        sh_assoc_changed()
-
-    def _on_ctx_menu_toggle(self):
-        on=bool(self.ctx_menu_var.get())
+    def _clear_our_fallback(self, ext):
+        # Если в HKCU\Software\Classes\<ext> по умолчанию записан наш ProgID,
+        # Windows продолжит открывать файлы нами даже без UserChoice — убираем.
         try:
-            if on: self._register_context_menu()
-            else: self._unregister_context_menu()
-            on=self._ctx_menu_installed()
-            self.ctx_menu_var.set(on)
-            self.flash("Пункт «Читать аудиокнигу» добавлен в меню файлов" if on
-                       else "Пункт «Читать аудиокнигу» убран из меню файлов")
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\%s"%ext,
+                                0, winreg.KEY_QUERY_VALUE|winreg.KEY_SET_VALUE) as k:
+                try: val=winreg.QueryValueEx(k, "")[0]
+                except OSError: val=""
+                if isinstance(val,str) and val.strip().lower()==PROGID.lower():
+                    try: winreg.DeleteValue(k, "")
+                    except OSError: winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "")
+        except OSError: pass
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\ApplicationAssociationToasts",
+                0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, PROGID+"_"+ext)
+        except OSError: pass
+
+    def _clear_user_choice(self, ext):
+        path=r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\%s\UserChoice"%ext
+        self._reg_delete_tree(path)
+        self._reg_delete_tree(path+"Latest")
+        self._clear_our_fallback(ext)
+
+    def _reg_del_value(self, subkey, value):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, value)
+        except OSError: pass
+
+    def _unregister_app(self):
+        # Полностью отвязываем программу от аудиофайлов: без UserChoice, без записи
+        # по умолчанию в Software\Classes\<ext> и без нашего ProgID в OpenWithProgids,
+        # чтобы Windows не открывала файлы нами «по инерции».
+        for e in AUDIO:
+            # Чужой выбор пользователя (другая программа) не трогаем.
+            if self._current_user_choice(e)==PROGID:
+                self._clear_user_choice(e)
+            else:
+                self._clear_our_fallback(e)
+            self._reg_del_value(r"Software\Classes\%s\OpenWithProgids"%e, PROGID)
+            self._reg_del_value(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\%s\OpenWithProgids"%e, PROGID)
+        self._reg_del_value(r"Software\RegisteredApplications", APP_REG_NAME)
+        self._reg_delete_tree(r"Software\Classes\AudiobookPlayer")
+        self._reg_delete_tree(r"Software\Classes\%s"%PROGID)
+        sh_assoc_changed()
+
+    def _on_assoc_toggle(self):
+        want=bool(self.assoc_var.get())
+        try:
+            if want:
+                cmd,icon=self._assoc_cmd_icon()
+                self._register_app(cmd, icon)
+                sid=current_user_sid()
+                if not sid: raise RuntimeError("не удалось определить SID пользователя")
+                for e in AUDIO: self._set_user_choice(e, PROGID, sid)
+            else:
+                self._unregister_app()
+            sh_assoc_changed()
+            ok=self._assoc_is_default()
+            if ok!=want:
+                raise RuntimeError("Windows не приняла изменение ассоциации")
+            self.assoc_var.set(ok)
+            self.flash("Ассоциация включена" if ok else "Ассоциация снята")
         except Exception as e:
-            self.ctx_menu_var.set(self._ctx_menu_installed())
+            self.assoc_var.set(self._assoc_is_default())
             messagebox.showerror("Ассоциация","Не удалось: %s"%e)
 
     def _register_app(self, cmd, icon):
@@ -1698,7 +1739,6 @@ class App:
         self._reg_set(r"Software\Classes\%s\Application"%pid, "ApplicationIcon", icon)
         self._reg_set(r"Software\Classes\%s\shell\open"%pid, "", "Открыть")
         self._reg_set(r"Software\Classes\%s\shell\open\command"%pid, "", cmd)
-        self._remove_legacy_read_verb()
         for e in AUDIO:
             try:
                 self._reg_set(r"Software\Classes\%s\OpenWithProgids"%e, pid, b"", winreg.REG_NONE)
@@ -1743,27 +1783,6 @@ class App:
             if datetime.now().replace(second=0, microsecond=0)==when:
                 return
 
-    def assoc_default(self):
-        if not messagebox.askyesno("По умолчанию",
-            "Назначить «Аудиокнигу» программой по умолчанию для .mp3, .wav и .wma?\n\n"
-            "Изменение действует для текущего пользователя.\n"
-            "Вернуть прежние программы можно в Параметрах Windows → Приложения по умолчанию."): return
-        try:
-            cmd,icon=self._assoc_cmd_icon()
-            self._register_app(cmd, icon)
-            sid=current_user_sid()
-            if not sid: raise RuntimeError("не удалось определить SID пользователя")
-            for e in AUDIO: self._set_user_choice(e, PROGID, sid)
-            sh_assoc_changed()
-            bad=[e for e in AUDIO if self._current_user_choice(e)!=PROGID]
-            if bad:
-                raise RuntimeError("Windows не приняла ассоциацию для: %s"%", ".join(bad))
-            messagebox.showinfo("Ассоциация",
-                "Готово. «Аудиокнига» назначена программой по умолчанию для .mp3, .wav и .wma.\n"
-                "Значок аудиофайлов обновлён.")
-        except Exception as e:
-            messagebox.showerror("Ассоциация","Не удалось: %s"%e)
-
     def help_keys(self):
         w=tk.Toplevel(self.root); w.title("Горячие клавиши"); w.configure(bg=PAPER)
         self._set_window_icon(w)
@@ -1771,21 +1790,21 @@ class App:
         t=tk.Text(w, bg=PAPER, fg=INK, font=("Consolas",10), bd=0, padx=16, pady=12)
         t.pack(fill="both", expand=True)
         t.insert("1.0",
-"Пробел      пауза / продолжить\n"
-"Enter       играть выбранную главу\n"
-"↑ / ↓       выбор главы в списке\n"
-"Двойной клик — играть / продолжить с места\n"
-"Один клик — только выбрать главу\n"
-"Правая кнопка — «Играть с начала» и др.\n"
-"Del         файл → в корзину\n"
-"F5          обновить папку\n"
-"Ctrl+O      открыть папку\n"
-"Esc         стоп\n"
-"Alt+колесо   размер шрифта дерева и списка глав\n"
-"Медиа-клавиши — пауза/play, стоп, следующая/предыдущая\n\n"
-"Мышь: клик/перетаскивание по полосе — перемотка,\n"
-"колесо над полосой — ±5 секунд.\n"
-"Правая кнопка на главе — меню.")
+    "Пробел      пауза / продолжить\n"
+    "Enter       играть выбранную главу\n"
+    "↑ / ↓       выбор главы в списке\n"
+    "Двойной клик — играть / продолжить с места\n"
+    "Один клик — только выбрать главу\n"
+    "Правая кнопка — «Играть с начала» и др.\n"
+    "Del         выбранный файл → в корзину\n"
+    "F5          обновить папку\n"
+    "Ctrl+O      открыть папку\n"
+    "Esc         стоп\n"
+    "Ctrl+колесо  размер шрифта дерева и списка глав\n"
+    "Медиа-клавиши — пауза/play, стоп, следующая/предыдущая\n\n"
+    "Мышь: клик/перетаскивание по полосе — перемотка,\n"
+    "колесо над полосой — ±5 секунд.\n"
+    "Правая кнопка на главе — меню.")
         t.configure(state="disabled")
 
     # ---------- клавиши / закрытие ----------
@@ -1798,9 +1817,9 @@ class App:
                     return
                 fn(); return "break"
             return h
-        self.root.bind_all("<Alt-MouseWheel>", self._wheel_font)
-        self.tree.bind("<Alt-MouseWheel>", self._wheel_font)
-        self.chapters.bind("<Alt-MouseWheel>", self._wheel_font)
+        self.root.bind_all("<Control-MouseWheel>", self._wheel_font)
+        self.tree.bind("<Control-MouseWheel>", self._wheel_font)
+        self.chapters.bind("<Control-MouseWheel>", self._wheel_font)
         self.root.bind_all("<space>", guard(self.play_pause))
         self.root.bind_all("<Escape>", guard(self.stop))
         self.root.bind_all("<F5>", guard(self._tree_refresh))
@@ -1822,12 +1841,16 @@ class App:
     def run(self): self.root.mainloop()
 
 # ================= вход =================
+
+_MUTEX_HANDLE = None
+
 def main():
+    global _MUTEX_HANDLE
     arg=None
     if len(sys.argv)>1:
         a=sys.argv[1]
         if os.path.isdir(a) or os.path.isfile(a): arg=os.path.abspath(a)
-    kernel32.CreateMutexW(None, False, MUTEX)
+    _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, MUTEX)
     if kernel32.GetLastError()==183:          # уже запущен — переслать путь и выйти
         # Не запускаем второй экземпляр: если первый не ответил, показываем сообщение.
         if not send_to_existing(arg or ""):
